@@ -27,11 +27,24 @@ import numpy as np
 CELL_SIZE_CM = 5.0
 
 # --- Log-odds tuning ---
+#
+# Driving the robot's center across a cell is direct, low-noise evidence
+# (the locator told us the robot was there), so one observation should be
+# enough to flip the cell from UNKNOWN to FREE. With the prior at p=0.5
+# (log-odds 0), reaching TAU_FREE=0.2 requires log-odds < ln(0.2/0.8) ~= -1.39,
+# so L_FREE = -1.6 makes a single visit decisive (p ~ 0.17) with margin.
+#
+# Collisions are now snapped to the cardinal cell directly in front of the
+# robot (see explore.mark_collision_wall), so L_OCC mirrors L_FREE: a single
+# bonk drives the cell to p ~ 0.83 and crosses TAU_OCC, classifying it
+# OCCUPIED. If the cell is later traversed and turns out to have been a
+# false positive, two drive-throughs flip it back below TAU_FREE.
 
-L_FREE = -0.4    # evidence weight for a traversed cell (p_free_obs ~ 0.4)
-L_OCC = 0.85     # evidence weight for a collision cell (p_occ_obs ~ 0.7)
+L_FREE = -1.6    # one drive-through -> FREE (p ~ 0.17)
+L_OCC = 1.6      # one collision -> OCCUPIED (p ~ 0.83)
 L_MAX = 5.0      # clamp: keeps |p| below ~0.993 so updates stay reversible
 L_PRIOR = 0.0    # log-odds of the p = 0.5 prior
+L_OCC_STICKY_FLOOR = 0.8  # keep confidently occupied cells immune to mark_free noise
 
 # --- Classification thresholds (on probability, not log-odds) ---
 
@@ -132,9 +145,15 @@ class Mapper:
     # ----- Observation updates (called by explore.py) -----
 
     def mark_free(self, cell: Cell) -> None:
-        """Fold a 'this cell was traversed' observation into the grid."""
+        """Fold a 'this cell was traversed' observation into the grid.
+
+        Confident wall cells are treated as sticky so pose jitter during
+        forward-drive polling cannot quickly erase a just-observed wall.
+        """
         cell = self._clamp_cell(cell)
         with self._lock:
+            if self._log_odds[cell] >= L_OCC_STICKY_FLOOR:
+                return
             # Negative evidence, clamped so the cell can still flip later
             updated = self._log_odds[cell] + L_FREE
             self._log_odds[cell] = max(-L_MAX, updated)

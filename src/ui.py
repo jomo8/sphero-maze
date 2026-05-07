@@ -1,171 +1,310 @@
 import math
-import threading
-from typing import Optional
+from typing import Optional, Tuple, TYPE_CHECKING
 
 import pygame
 
-from robot import Pose, Robot
+from mapping import MapSnapshot
+from robot import Pose
+
+if TYPE_CHECKING:
+    from explore import ExplorerSnapshot
+    from navigation import NavSnapshot
 
 
-WINDOW_WIDTH = 900
-WINDOW_HEIGHT = 640
-MAP_LEFT = 220
-MAP_TOP = 20
-MAP_WIDTH = WINDOW_WIDTH - MAP_LEFT - 20
-MAP_HEIGHT = WINDOW_HEIGHT - 40
-CM_TO_PX = 4.0
-TURN_STEP_DEG = 90.0
-WALL_LENGTH_PX = 16
-WALL_LENGTH_CM = WALL_LENGTH_PX / CM_TO_PX
-WALL_FORWARD_OFFSET_CM = 4.0
+Cell = Tuple[int, int]
+
+_PANEL_W = 240
+_MARGIN = 20
+_TARGET_MAP_PX = 624
+_ROBOT_RADIUS = 5
+_HEADING_LEN = 16
+_VIEW_N = 26
+_ORIGIN_MARGIN = 3
 
 
-def _world_to_screen(x_cm: float, y_cm: float):
-    center_x = MAP_LEFT + MAP_WIDTH // 2
-    center_y = MAP_TOP + MAP_HEIGHT // 2
-    screen_x = int(round(center_x + x_cm * CM_TO_PX))
-    screen_y = int(round(center_y - y_cm * CM_TO_PX))
-    return screen_x, screen_y
+class MapUI:
+    def __init__(self, phase_name: str):
+        self._phase_name = phase_name
+        self._screen: Optional[pygame.Surface] = None
+        self._font: Optional[pygame.font.Font] = None
+        self._small_font: Optional[pygame.font.Font] = None
+        self._clock: Optional[pygame.time.Clock] = None
+        self._running = False
 
+        self._cell_px = _TARGET_MAP_PX // _VIEW_N
+        self._map_px = _VIEW_N * self._cell_px
+        self._map_left = _PANEL_W + _MARGIN
+        self._map_top = _MARGIN
 
-def run_ui():
-    state_lock = threading.Lock()
-    collision_walls: list[tuple[float, float, float]] = []
-    latest_pose: Optional[Pose] = None
+        self._x_start = 0
+        self._y_start = 0
 
-    def handle_collision(_):
-        nonlocal latest_pose
-        with state_lock:
-            if latest_pose is not None:
-                collision_walls.append((latest_pose.x, latest_pose.y, latest_pose.heading))
-
-    with Robot(handle_collision=handle_collision) as robot:
+    def init(self) -> None:
         pygame.init()
-        screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
-        pygame.display.set_caption("Robot Collision Map")
-        font = pygame.font.SysFont(None, 30)
-        small_font = pygame.font.SysFont(None, 24)
-        clock = pygame.time.Clock()
 
-        running = True
-        forward_thread_state = {"thread": None}
-        move_error = {"message": ""}
+        win_w = _PANEL_W + _MARGIN + self._map_px + _MARGIN
+        win_h = _MARGIN + self._map_px + _MARGIN
+        self._screen = pygame.display.set_mode((win_w, win_h))
+        pygame.display.set_caption(f"Session - {self._phase_name}")
 
-        def run_continuous_forward():
-            try:
-                robot.move_forward(0)
-            except Exception as exc:
-                move_error["message"] = str(exc)
+        self._font = pygame.font.SysFont(None, 28)
+        self._small_font = pygame.font.SysFont(None, 22)
+        self._clock = pygame.time.Clock()
+        self._running = True
 
-        def start_continuous_forward():
-            forward_thread = forward_thread_state["thread"]
-            if forward_thread is not None and forward_thread.is_alive():
-                return
-            move_error["message"] = ""
-            new_thread = threading.Thread(target=run_continuous_forward, daemon=True)
-            forward_thread_state["thread"] = new_thread
-            new_thread.start()
+    def close(self) -> None:
+        pygame.quit()
+        self._running = False
 
-        try:
-            while running:
-                for event in pygame.event.get():
-                    if event.type == pygame.QUIT:
-                        running = False
-                    elif event.type == pygame.KEYDOWN:
-                        if event.key in (pygame.K_ESCAPE, pygame.K_q):
-                            running = False
-                        elif event.key == pygame.K_UP:
-                            start_continuous_forward()
-                        elif event.key == pygame.K_DOWN:
-                            robot.stop()
-                        elif event.key == pygame.K_LEFT:
-                            robot.turn_left(TURN_STEP_DEG)
-                        elif event.key == pygame.K_RIGHT:
-                            robot.turn_right(TURN_STEP_DEG)
-                    elif event.type == pygame.KEYUP:
-                        if event.key in (pygame.K_UP, pygame.K_DOWN):
-                            robot.stop()
+    @property
+    def running(self) -> bool:
+        return self._running
 
-                pose_text = "x: -- cm   y: -- cm"
-                heading_text = "heading: -- deg"
-                try:
-                    pose = robot.get_pose()
-                    pose_text = f"x: {pose.x:.1f} cm   y: {pose.y:.1f} cm"
-                    heading_text = f"heading: {pose.heading:.1f} deg"
-                    with state_lock:
-                        latest_pose = pose
-                        walls_snapshot = list(collision_walls)
-                except RuntimeError:
-                    with state_lock:
-                        walls_snapshot = list(collision_walls)
+    def tick(
+        self,
+        snapshot: MapSnapshot,
+        pose: Optional[Pose],
+        explorer_snapshot: Optional["ExplorerSnapshot"] = None,
+        nav_snapshot: Optional["NavSnapshot"] = None,
+        goal_cell: Optional[Cell] = None,
+        fps: int = 30,
+        on_event=None,
+    ) -> bool:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                self._running = False
+            elif event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_q):
+                self._running = False
+            elif on_event:
+                on_event(event)
 
-                screen.fill((18, 21, 28))
+        if not self._running:
+            return False
 
-                pygame.draw.rect(screen, (30, 35, 46), (MAP_LEFT, MAP_TOP, MAP_WIDTH, MAP_HEIGHT))
-                pygame.draw.rect(screen, (70, 80, 104), (MAP_LEFT, MAP_TOP, MAP_WIDTH, MAP_HEIGHT), 1)
+        self._update_viewport(snapshot, goal_cell)
+        self._render(snapshot, pose, explorer_snapshot, nav_snapshot, goal_cell)
+        self._clock.tick(fps)
+        return True
 
-                origin_x, origin_y = _world_to_screen(0.0, 0.0)
-                pygame.draw.line(screen, (55, 63, 82), (MAP_LEFT, origin_y), (MAP_LEFT + MAP_WIDTH, origin_y), 1)
-                pygame.draw.line(screen, (55, 63, 82), (origin_x, MAP_TOP), (origin_x, MAP_TOP + MAP_HEIGHT), 1)
+    def _update_viewport(self, snapshot: MapSnapshot, goal_cell: Optional[Cell]) -> None:
+        origin_row, origin_col = snapshot.origin_cell
+        anchor_row, anchor_col = (goal_cell if goal_cell is not None else (origin_row, origin_col))
 
-                for cx, cy, heading_deg in walls_snapshot:
-                    heading_rad = math.radians(heading_deg)
-                    forward_x = math.sin(heading_rad)
-                    forward_y = math.cos(heading_rad)
-                    wall_center_x = cx + forward_x * WALL_FORWARD_OFFSET_CM
-                    wall_center_y = cy + forward_y * WALL_FORWARD_OFFSET_CM
+        self._x_start = anchor_row - _ORIGIN_MARGIN
+        self._y_start = anchor_col - _ORIGIN_MARGIN
 
-                    # Wall is perpendicular to robot heading at impact.
-                    tangent_x = math.cos(heading_rad)
-                    tangent_y = -math.sin(heading_rad)
-                    half_len_cm = WALL_LENGTH_CM / 2.0
+    def _render(
+        self,
+        snapshot: MapSnapshot,
+        pose: Optional[Pose],
+        explorer_snapshot: Optional["ExplorerSnapshot"],
+        nav_snapshot: Optional["NavSnapshot"],
+        goal_cell: Optional[Cell],
+    ) -> None:
+        self._screen.fill((18, 21, 28))
 
-                    start_world_x = wall_center_x - tangent_x * half_len_cm
-                    start_world_y = wall_center_y - tangent_y * half_len_cm
-                    end_world_x = wall_center_x + tangent_x * half_len_cm
-                    end_world_y = wall_center_y + tangent_y * half_len_cm
+        self._draw_map(snapshot)
+        if nav_snapshot is not None:
+            self._draw_nav_path(nav_snapshot)
+        if explorer_snapshot is not None and explorer_snapshot.target_cell is not None:
+            self._draw_target_cell(explorer_snapshot.target_cell, color=(245, 215, 95))
+        if goal_cell is not None:
+            self._draw_target_cell(goal_cell, color=(255, 160, 80))
+        if pose is not None:
+            self._draw_robot(snapshot, pose)
+        self._draw_panel(snapshot, pose, explorer_snapshot, nav_snapshot, goal_cell)
+        pygame.display.flip()
 
-                    start = _world_to_screen(start_world_x, start_world_y)
-                    end = _world_to_screen(end_world_x, end_world_y)
+    def _draw_map(self, snapshot: MapSnapshot) -> None:
+        probs = snapshot.probabilities
+        rows, cols = snapshot.grid_shape
+        cell = self._cell_px
+        grid_color = (60, 70, 90)
 
-                    sx, sy = start
-                    ex, ey = end
-                    if (
-                        MAP_LEFT <= sx <= MAP_LEFT + MAP_WIDTH
-                        and MAP_TOP <= sy <= MAP_TOP + MAP_HEIGHT
-                        and MAP_LEFT <= ex <= MAP_LEFT + MAP_WIDTH
-                        and MAP_TOP <= ey <= MAP_TOP + MAP_HEIGHT
-                    ):
-                        pygame.draw.line(screen, (230, 72, 72), start, end, 3)
+        for vy in range(_VIEW_N):
+            y_cell = self._y_start + (_VIEW_N - 1 - vy)
+            for vx in range(_VIEW_N):
+                x_cell = self._x_start + vx
+                if 0 <= x_cell < rows and 0 <= y_cell < cols:
+                    p = float(probs[x_cell, y_cell])
+                else:
+                    p = 0.5
 
-                if "pose" in locals():
-                    rx, ry = _world_to_screen(pose.x, pose.y)
-                    if MAP_LEFT <= rx <= MAP_LEFT + MAP_WIDTH and MAP_TOP <= ry <= MAP_TOP + MAP_HEIGHT:
-                        pygame.draw.circle(screen, (110, 230, 160), (rx, ry), 6)
+                brightness = int(max(0, min(255, round(255.0 * (1.0 - p)))))
+                rect = pygame.Rect(
+                    self._map_left + vx * cell,
+                    self._map_top + vy * cell,
+                    cell,
+                    cell,
+                )
+                pygame.draw.rect(self._screen, (brightness, brightness, brightness), rect)
 
-                info_title = font.render("Live Pose", True, (230, 235, 245))
-                info_pose = small_font.render(pose_text, True, (180, 220, 255))
-                info_heading = small_font.render(heading_text, True, (180, 220, 255))
-                info_collisions = small_font.render(f"collisions: {len(walls_snapshot)}", True, (245, 230, 120))
+        for i in range(_VIEW_N + 1):
+            x = self._map_left + i * cell
+            y = self._map_top + i * cell
+            pygame.draw.line(self._screen, grid_color, (x, self._map_top), (x, self._map_top + self._map_px))
+            pygame.draw.line(self._screen, grid_color, (self._map_left, y), (self._map_left + self._map_px, y))
 
-                screen.blit(info_title, (20, 30))
-                screen.blit(info_pose, (20, 72))
-                screen.blit(info_heading, (20, 102))
-                screen.blit(info_collisions, (20, 132))
+        pygame.draw.rect(
+            self._screen,
+            (70, 80, 104),
+            (self._map_left, self._map_top, self._map_px, self._map_px),
+            1,
+        )
 
-                if move_error["message"]:
-                    error_surface = small_font.render(f"move error: {move_error['message']}", True, (255, 130, 130))
-                    screen.blit(error_surface, (20, 212))
+    def _cell_to_screen(self, cell: Cell) -> Optional[Tuple[int, int]]:
+        row, col = cell
+        vx = row - self._x_start
+        vy = (self._y_start + _VIEW_N - 1) - col
+        if not (0 <= vx < _VIEW_N and 0 <= vy < _VIEW_N):
+            return None
+        sx = self._map_left + int(round((vx + 0.5) * self._cell_px))
+        sy = self._map_top + int(round((vy + 0.5) * self._cell_px))
+        return (sx, sy)
 
-                pygame.display.flip()
-                clock.tick(60)
-        finally:
-            robot.stop()
-            forward_thread = forward_thread_state["thread"]
-            if forward_thread is not None and forward_thread.is_alive():
-                forward_thread.join(timeout=0.5)
-            pygame.quit()
+    def _world_to_screen(
+        self,
+        snapshot: MapSnapshot,
+        x_cm: float,
+        y_cm: float,
+    ) -> Optional[Tuple[int, int]]:
+        origin_row, origin_col = snapshot.origin_cell
+        x_cell = origin_row + (x_cm / snapshot.cell_size_cm)
+        y_cell = origin_col + (y_cm / snapshot.cell_size_cm)
 
+        vx = x_cell - self._x_start
+        vy = (self._y_start + _VIEW_N - 1) - y_cell
 
-if __name__ == "__main__":
-    run_ui()
+        if not (-0.5 <= vx <= _VIEW_N - 0.5 and -0.5 <= vy <= _VIEW_N - 0.5):
+            return None
+        sx = self._map_left + int(round((vx + 0.5) * self._cell_px))
+        sy = self._map_top + int(round((vy + 0.5) * self._cell_px))
+        return (sx, sy)
+
+    def _draw_target_cell(self, target_cell: Cell, color: Tuple[int, int, int]) -> None:
+        center = self._cell_to_screen(target_cell)
+        if center is None:
+            return
+        pygame.draw.circle(self._screen, color, center, max(4, self._cell_px // 2), 2)
+
+    def _draw_nav_path(self, nav_snapshot: "NavSnapshot") -> None:
+        if len(nav_snapshot.current_path) < 2:
+            return
+        points = [self._cell_to_screen(cell) for cell in nav_snapshot.current_path]
+        points = [pt for pt in points if pt is not None]
+        if len(points) >= 2:
+            pygame.draw.lines(self._screen, (110, 205, 250), False, points, 3)
+
+    def _draw_robot(self, snapshot: MapSnapshot, pose: Pose) -> None:
+        center = self._world_to_screen(snapshot, pose.x, pose.y)
+        if center is None:
+            return
+
+        heading_rad = math.radians(pose.heading)
+        dx = int(round(math.sin(heading_rad) * _HEADING_LEN))
+        dy = int(round(-math.cos(heading_rad) * _HEADING_LEN))
+
+        pygame.draw.line(
+            self._screen,
+            (255, 220, 80),
+            center,
+            (center[0] + dx, center[1] + dy),
+            2,
+        )
+        pygame.draw.circle(self._screen, (110, 230, 160), center, _ROBOT_RADIUS)
+
+    def _draw_panel(
+        self,
+        snapshot: MapSnapshot,
+        pose: Optional[Pose],
+        explorer_snapshot: Optional["ExplorerSnapshot"],
+        nav_snapshot: Optional["NavSnapshot"],
+        goal_cell: Optional[Cell],
+    ) -> None:
+        panel_rect = pygame.Rect(0, 0, _PANEL_W, self._screen.get_height())
+        pygame.draw.rect(self._screen, (30, 35, 46), panel_rect)
+
+        y = 26
+        self._screen.blit(
+            self._font.render(f"{self._phase_name} Map", True, (230, 235, 245)),
+            (12, y),
+        )
+        y += 38
+
+        if pose is not None:
+            pose_lines = [
+                f"x:   {pose.x:+.1f} cm",
+                f"y:   {pose.y:+.1f} cm",
+                f"hdg: {pose.heading:.1f} deg",
+            ]
+            pose_color = (180, 220, 255)
+        else:
+            pose_lines = ["x:   --", "y:   --", "hdg: --"]
+            pose_color = (120, 130, 150)
+
+        for line in pose_lines:
+            self._screen.blit(self._small_font.render(line, True, pose_color), (12, y))
+            y += 22
+
+        y += 8
+        self._screen.blit(
+            self._small_font.render(f"coverage: {snapshot.coverage * 100:.1f}%", True, (200, 225, 180)),
+            (12, y),
+        )
+        y += 24
+
+        if explorer_snapshot is not None:
+            self._screen.blit(
+                self._small_font.render(
+                    f"collisions: {explorer_snapshot.collision_count}",
+                    True,
+                    (245, 230, 120),
+                ),
+                (12, y),
+            )
+            y += 24
+            self._screen.blit(
+                self._small_font.render(
+                    f"target: {explorer_snapshot.target_cell}",
+                    True,
+                    (220, 210, 150),
+                ),
+                (12, y),
+            )
+            y += 24
+
+        if nav_snapshot is not None:
+            self._screen.blit(
+                self._small_font.render(
+                    f"path cells: {len(nav_snapshot.current_path)}",
+                    True,
+                    (150, 220, 250),
+                ),
+                (12, y),
+            )
+            y += 24
+
+        if goal_cell is not None:
+            self._screen.blit(
+                self._small_font.render(f"goal: {goal_cell}", True, (255, 175, 120)),
+                (12, y),
+            )
+            y += 24
+
+        y += 8
+        self._screen.blit(
+            self._small_font.render("Legend", True, (200, 205, 215)),
+            (12, y),
+        )
+        y += 22
+
+        legend = [
+            ((230, 230, 230), "free"),
+            ((128, 128, 128), "unknown"),
+            ((30, 30, 30), "occupied"),
+        ]
+        for color, label in legend:
+            pygame.draw.rect(self._screen, color, (12, y, 14, 14))
+            pygame.draw.rect(self._screen, (70, 80, 104), (12, y, 14, 14), 1)
+            self._screen.blit(self._small_font.render(label, True, (180, 185, 195)), (32, y))
+            y += 20

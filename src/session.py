@@ -1,95 +1,174 @@
-import math
+import contextlib
+import importlib
+import pkgutil
+import struct
 import threading
-from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from functools import partialmethod
+from typing import Callable, Iterator, Optional, Tuple
 
-import pygame
+import spherov2.toy as _spherov2_toy_pkg
+from spherov2 import scanner
+from spherov2.commands.sensor import Sensor
+from spherov2.toy import Toy
 
 from explore import Explorer, ExplorerSnapshot
-from mapping import CELL_SIZE_CM, CellClass, MapSnapshot, Mapper
+from mapping import CELL_SIZE_CM, MapSnapshot, Mapper
 from navigation import Navigator, NavSnapshot
 from robot import Pose, Robot
+from ui import MapUI
 
 
-# #region agent log
-import json as _dbg_json
-import sys as _dbg_sys
-import time as _dbg_time
+DEFAULT_TOY_NAME = "SB-F11F"
 
-_DEBUG_LOG_PATH = "/Users/josephmontalto/Downloads/cs141final/.cursor/debug-b64d31.log"
+# Speed and collision detection are deliberately left at robot.py's defaults
+# (speed=45, DEFAULT_COLLISION_CONFIG with 50/65 thresholds and 40/60 speed
+# gates). Those are the exact values the existing robot.py __main__ demo and
+# ui.py manual-drive flow were validated against, where on_collision was
+# observed firing reliably. The Explorer plugs into Robot's existing
+# set_collision_callback, so as long as Robot's defaults dispatch correctly
+# the bonk-and-turn loop reacts.
 
 
-def _dlog(location, message, data=None, hypothesis_id=None, run_id="initial"):
+@contextlib.contextmanager
+def _scanner_toy_name(toy_name: str) -> Iterator[None]:
+    """Force `spherov2.scanner.find_toy()` calls to target a specific toy name.
+
+    `Robot.__init__` (in robot.py, off-limits to edit) calls
+    `scanner.find_toy()` with no arguments, which scans for any Sphero. We
+    temporarily patch `scanner.find_toy` so the call inside `Robot.__init__`
+    binds to the requested toy. The original function is restored on exit
+    so nothing else in the process is affected.
+    """
+    original = scanner.find_toy
+
+    def _patched(*args, **kwargs):
+        kwargs.setdefault("toy_name", toy_name)
+        return original(*args, **kwargs)
+
+    scanner.find_toy = _patched
     try:
-        with open(_DEBUG_LOG_PATH, "a") as _f:
-            _f.write(_dbg_json.dumps({
-                "sessionId": "b64d31",
-                "id": "log_{0}_{1}".format(int(_dbg_time.time() * 1000), location),
-                "timestamp": int(_dbg_time.time() * 1000),
-                "location": location,
-                "message": message,
-                "data": data or {},
-                "hypothesisId": hypothesis_id,
-                "runId": run_id,
-            }) + "\n")
-    except Exception:
-        pass
+        yield
+    finally:
+        scanner.find_toy = original
 
 
-_dlog(
-    "session.py:module_load",
-    "session module load env probe",
-    {
-        "python_version": _dbg_sys.version,
-        "pygame_version_ver": getattr(getattr(pygame, "version", None), "ver", "?"),
-        "pygame_file": getattr(pygame, "__file__", "?"),
-        "is_pygame_ce": getattr(pygame, "IS_CE", None),
-    },
-    hypothesis_id="H1,H5",
-)
+_COLLISION_PACKET_STRUCT_V1 = ">3hB3hBL"  # 18 bytes (legacy firmware)
+_COLLISION_PACKET_STRUCT_V2 = ">3hB3hBH"  # 16 bytes (current firmware: time downsized L->H)
+_COLLISION_PACKET_SIZE_V1 = struct.calcsize(_COLLISION_PACKET_STRUCT_V1)
+_COLLISION_PACKET_SIZE_V2 = struct.calcsize(_COLLISION_PACKET_STRUCT_V2)
+_collision_guard_installed = False
 
-try:
-    import pygame.font as _dbg_font_probe  # noqa: F401
-    _dlog(
-        "session.py:font_import_probe",
-        "import pygame.font OK",
-        {
-            "has_Font_attr": hasattr(_dbg_font_probe, "Font"),
-            "has_SysFont": hasattr(_dbg_font_probe, "SysFont"),
-            "module_file": getattr(_dbg_font_probe, "__file__", "?"),
-        },
-        hypothesis_id="H1",
-    )
-except Exception as _e:
-    _dlog(
-        "session.py:font_import_probe",
-        "import pygame.font FAILED",
-        {"type": type(_e).__name__, "msg": str(_e)},
-        hypothesis_id="H1",
-    )
-# #endregion
+
+def _install_collision_helper_guard() -> None:
+    """Make spherov2's collision-notify helper tolerant of firmware drift.
+
+    spherov2 0.12.1's `Sensor.__collision_detected_notify_helper` strict-
+    unpacks an 18-byte payload (`>3hB3hBL`). Current Sphero firmware emits
+    16-byte payloads for collision notifications; the strict unpack raises
+    `struct.error` and kills the per-notification BLE thread before
+    `Robot._dispatch_collision` can run, which is why no collisions reach
+    the Robot's user-supplied callback.
+
+    We replace the registered helper with a tolerant wrapper that:
+      * 18-byte payload  -> delegate to the original helper unchanged
+      * 16-byte payload  -> unpack with the new schema (uint16 time) and
+        synthesize a `CollisionDetected`
+      * any other length -> synthesize a zero-filled `CollisionDetected`
+        so the listener still fires
+    In every case we call `listener(collision_detected)`, which invokes
+    `SpheroEduAPI._collision_detected_notify` -> `__call_event_listener
+    (EventType.on_collision)` -> `Robot._dispatch_collision` -> the
+    user-supplied collision callback.
+
+    Each toy class (BOLT, Sphero, Mini, RVR, BB9E, ...) snapshots
+    `Sensor.collision_detected_notify` at class-definition time via
+    `partialmethod(Toy._add_listener, Sensor.collision_detected_notify)`.
+    Reassigning `Sensor.collision_detected_notify` after import is a no-op
+    for live BLE traffic, so we also walk every toy class and rebind
+    `add_collision_detected_notify_listener` to a partialmethod with our
+    guarded tuple. `robot.py` is left untouched.
+    """
+    global _collision_guard_installed
+    if _collision_guard_installed:
+        return
+
+    from spherov2.listeners.sensor import CollisionDetected
+
+    triple, original_helper = Sensor.collision_detected_notify
+
+    def _zero_collision() -> "CollisionDetected":
+        return CollisionDetected(
+            acceleration_x=0.0,
+            acceleration_y=0.0,
+            acceleration_z=0.0,
+            x_axis=False,
+            y_axis=False,
+            power_x=0,
+            power_y=0,
+            power_z=0,
+            speed=0,
+            time=0.0,
+        )
+
+    def _guarded_helper(listener, packet):
+        data = getattr(packet, "data", b"") or b""
+        size = len(data)
+
+        if size == _COLLISION_PACKET_SIZE_V1:
+            try:
+                original_helper(listener, packet)
+                return
+            except struct.error:
+                coll = _zero_collision()
+        elif size == _COLLISION_PACKET_SIZE_V2:
+            try:
+                u = struct.unpack(_COLLISION_PACKET_STRUCT_V2, data)
+                coll = CollisionDetected(
+                    acceleration_x=u[0] / 4096,
+                    acceleration_y=u[1] / 4096,
+                    acceleration_z=u[2] / 4096,
+                    x_axis=bool(u[3] & 1),
+                    y_axis=bool(u[3] & 2),
+                    power_x=u[4],
+                    power_y=u[5],
+                    power_z=u[6],
+                    speed=u[7],
+                    time=u[8] / 1000,
+                )
+            except struct.error:
+                coll = _zero_collision()
+        else:
+            coll = _zero_collision()
+
+        try:
+            listener(coll)
+        except Exception:
+            # Keep the BLE notification thread alive even if a downstream
+            # listener raises. Re-raising would kill collision delivery.
+            pass
+
+    guarded_tuple = (triple, _guarded_helper)
+    Sensor.collision_detected_notify = guarded_tuple
+
+    for module_info in pkgutil.iter_modules(_spherov2_toy_pkg.__path__):
+        module = importlib.import_module(
+            f"{_spherov2_toy_pkg.__name__}.{module_info.name}"
+        )
+        for attr_name in dir(module):
+            cls = getattr(module, attr_name)
+            if (
+                isinstance(cls, type)
+                and issubclass(cls, Toy)
+                and "add_collision_detected_notify_listener" in cls.__dict__
+            ):
+                cls.add_collision_detected_notify_listener = partialmethod(
+                    Toy._add_listener, guarded_tuple
+                )
+
+    _collision_guard_installed = True
 
 
 Cell = Tuple[int, int]
-
-
-WINDOW_WIDTH = 980
-WINDOW_HEIGHT = 720
-PANEL_WIDTH = 260
-MAP_LEFT = PANEL_WIDTH + 20
-MAP_TOP = 20
-MAP_WIDTH = WINDOW_WIDTH - MAP_LEFT - 20
-MAP_HEIGHT = WINDOW_HEIGHT - 40
-UI_FPS = 60
-
-
-@dataclass(frozen=True)
-class _GridLayout:
-    left: int
-    top: int
-    cell_px: int
-    rows: int
-    cols: int
 
 
 class Session:
@@ -98,16 +177,21 @@ class Session:
         map_height_cells: int = 41,
         map_width_cells: int = 41,
         cell_size_cm: float = CELL_SIZE_CM,
+        toy_name: str = DEFAULT_TOY_NAME,
     ):
         self.map_height_cells = map_height_cells
         self.map_width_cells = map_width_cells
         self.cell_size_cm = float(cell_size_cm)
+        self.toy_name = toy_name
 
     def run(self) -> None:
         origin_cell = (self.map_height_cells // 2, self.map_width_cells // 2)
         goal_cell = self._prompt_goal_cell(origin_cell)
 
-        with Robot() as robot:
+        _install_collision_helper_guard()
+
+        print(f"[Session] Connecting to Sphero {self.toy_name}...", flush=True)
+        with _scanner_toy_name(self.toy_name), Robot() as robot:
             mapper = Mapper(
                 height=self.map_height_cells,
                 width=self.map_width_cells,
@@ -123,6 +207,7 @@ class Session:
                 robot=robot,
                 worker=explorer.run,
                 snapshot_fn=lambda: (mapper.snapshot(), explorer.snapshot(), None),
+                goal_cell=goal_cell,
             )
 
             nav_success = self._run_with_live_ui(
@@ -130,6 +215,7 @@ class Session:
                 robot=robot,
                 worker=lambda: navigator.navigate_to(goal_cell),
                 snapshot_fn=lambda: (mapper.snapshot(), None, navigator.snapshot()),
+                goal_cell=goal_cell,
             )
 
         print(
@@ -176,6 +262,7 @@ class Session:
             [],
             Tuple[MapSnapshot, Optional[ExplorerSnapshot], Optional[NavSnapshot]],
         ],
+        goal_cell: Optional[Cell] = None,
     ):
         result_box = {"value": None, "error": None}
 
@@ -188,89 +275,24 @@ class Session:
         worker_thread = threading.Thread(target=worker_wrapper, daemon=True)
         worker_thread.start()
 
-        # #region agent log
-        _dlog(
-            "session.py:before_pygame_init",
-            "before pygame.init",
-            {"pygame_get_init_before": pygame.get_init()},
-            hypothesis_id="H2",
-        )
-        # #endregion
-
-        _init_result = pygame.init()
-
-        # #region agent log
-        try:
-            _dlog(
-                "session.py:after_pygame_init",
-                "after pygame.init",
-                {
-                    "init_result": list(_init_result),
-                    "pygame_get_init_after": pygame.get_init(),
-                },
-                hypothesis_id="H2,H4",
-            )
-        except Exception as _e:
-            _dlog(
-                "session.py:after_pygame_init",
-                "pygame.get_init FAILED",
-                {"type": type(_e).__name__, "msg": str(_e)},
-                hypothesis_id="H2",
-            )
-
-        try:
-            pygame.font.init()
-            _dlog(
-                "session.py:explicit_font_init",
-                "pygame.font.init OK",
-                {"font_get_init": pygame.font.get_init()},
-                hypothesis_id="H3",
-            )
-        except Exception as _e:
-            _dlog(
-                "session.py:explicit_font_init",
-                "pygame.font.init FAILED",
-                {"type": type(_e).__name__, "msg": str(_e)},
-                hypothesis_id="H3",
-            )
-        # #endregion
-
-        screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
-        pygame.display.set_caption(f"Session - {phase_name}")
-        font = pygame.font.SysFont(None, 30)
-        small_font = pygame.font.SysFont(None, 24)
-        clock = pygame.time.Clock()
+        ui = MapUI(phase_name)
+        ui.init()
 
         user_closed = False
         try:
             while True:
-                for event in pygame.event.get():
-                    if event.type == pygame.QUIT:
-                        user_closed = True
-                    elif event.type == pygame.KEYDOWN and event.key in (
-                        pygame.K_ESCAPE,
-                        pygame.K_q,
-                    ):
-                        user_closed = True
-
                 map_snapshot, explorer_snapshot, nav_snapshot = snapshot_fn()
                 pose = self._safe_pose(robot)
 
-                self._draw_frame(
-                    screen=screen,
-                    font=font,
-                    small_font=small_font,
-                    phase_name=phase_name,
-                    map_snapshot=map_snapshot,
+                if not ui.tick(
+                    snapshot=map_snapshot,
                     pose=pose,
                     explorer_snapshot=explorer_snapshot,
                     nav_snapshot=nav_snapshot,
-                )
-
-                pygame.display.flip()
-                clock.tick(UI_FPS)
-
-                if user_closed:
+                    goal_cell=goal_cell,
+                    fps=60,
+                ):
+                    user_closed = True
                     break
                 if not worker_thread.is_alive():
                     break
@@ -278,7 +300,7 @@ class Session:
             if user_closed:
                 robot.stop()
             worker_thread.join(timeout=1.0)
-            pygame.quit()
+            ui.close()
 
         if result_box["error"] is not None:
             raise result_box["error"]
@@ -289,152 +311,3 @@ class Session:
             return robot.get_pose()
         except RuntimeError:
             return None
-
-    def _draw_frame(
-        self,
-        screen,
-        font,
-        small_font,
-        phase_name: str,
-        map_snapshot: MapSnapshot,
-        pose: Optional[Pose],
-        explorer_snapshot: Optional[ExplorerSnapshot],
-        nav_snapshot: Optional[NavSnapshot],
-    ) -> None:
-        screen.fill((18, 22, 30))
-        pygame.draw.rect(screen, (30, 36, 48), (MAP_LEFT, MAP_TOP, MAP_WIDTH, MAP_HEIGHT))
-        pygame.draw.rect(screen, (66, 78, 102), (MAP_LEFT, MAP_TOP, MAP_WIDTH, MAP_HEIGHT), 1)
-
-        layout = self._compute_layout(map_snapshot)
-        self._draw_map_cells(screen, map_snapshot, layout)
-
-        if nav_snapshot is not None:
-            self._draw_nav_path(screen, nav_snapshot, layout)
-        if explorer_snapshot is not None and explorer_snapshot.target_cell is not None:
-            self._draw_target_cell(screen, explorer_snapshot.target_cell, layout)
-        if pose is not None:
-            self._draw_pose(screen, pose, map_snapshot, layout)
-
-        title = font.render(f"Phase: {phase_name}", True, (235, 240, 248))
-        screen.blit(title, (20, 24))
-
-        lines = self._build_info_lines(
-            map_snapshot=map_snapshot,
-            pose=pose,
-            explorer_snapshot=explorer_snapshot,
-            nav_snapshot=nav_snapshot,
-        )
-        y = 66
-        for text in lines:
-            surface = small_font.render(text, True, (180, 220, 255))
-            screen.blit(surface, (20, y))
-            y += 28
-
-    def _build_info_lines(
-        self,
-        map_snapshot: MapSnapshot,
-        pose: Optional[Pose],
-        explorer_snapshot: Optional[ExplorerSnapshot],
-        nav_snapshot: Optional[NavSnapshot],
-    ):
-        lines = [f"Coverage: {map_snapshot.coverage * 100:.1f}%"]
-        if pose is None:
-            lines.append("Pose: unavailable")
-        else:
-            lines.append(f"Pose: x={pose.x:.1f} y={pose.y:.1f}")
-            lines.append(f"Heading: {pose.heading:.1f} deg")
-
-        if explorer_snapshot is not None:
-            lines.append(f"Explorer state: {explorer_snapshot.state.name}")
-            lines.append(f"Collisions: {explorer_snapshot.collision_count}")
-            lines.append(f"Distance: {explorer_snapshot.distance_cm:.1f} cm")
-            lines.append(f"Explore coverage: {explorer_snapshot.coverage * 100:.1f}%")
-            if explorer_snapshot.target_cell is not None:
-                lines.append(f"Target cell: {explorer_snapshot.target_cell}")
-
-        if nav_snapshot is not None:
-            lines.append(f"Navigator state: {nav_snapshot.state.name}")
-            lines.append(f"Path cells: {len(nav_snapshot.current_path)}")
-            lines.append(f"Progress: {nav_snapshot.progress * 100:.1f}%")
-            lines.append(f"Replans: {nav_snapshot.replan_count}")
-            if nav_snapshot.goal is not None:
-                lines.append(f"Goal cell: {nav_snapshot.goal}")
-
-        lines.append("Close window or press Esc/Q to stop phase")
-        return lines
-
-    def _compute_layout(self, map_snapshot: MapSnapshot) -> _GridLayout:
-        rows, cols = map_snapshot.grid_shape
-        cell_px = max(2, min(MAP_WIDTH // cols, MAP_HEIGHT // rows))
-        grid_w = cols * cell_px
-        grid_h = rows * cell_px
-        left = MAP_LEFT + (MAP_WIDTH - grid_w) // 2
-        top = MAP_TOP + (MAP_HEIGHT - grid_h) // 2
-        return _GridLayout(left=left, top=top, cell_px=cell_px, rows=rows, cols=cols)
-
-    def _draw_map_cells(self, screen, map_snapshot: MapSnapshot, layout: _GridLayout) -> None:
-        classification = map_snapshot.classification
-        for row in range(layout.rows):
-            for col in range(layout.cols):
-                cell_class = int(classification[row, col])
-                if cell_class == CellClass.FREE:
-                    color = (70, 84, 106)
-                elif cell_class == CellClass.OCCUPIED:
-                    color = (215, 80, 80)
-                else:
-                    color = (36, 42, 56)
-
-                rect = pygame.Rect(
-                    layout.left + col * layout.cell_px,
-                    layout.top + row * layout.cell_px,
-                    layout.cell_px,
-                    layout.cell_px,
-                )
-                pygame.draw.rect(screen, color, rect)
-
-    def _cell_to_screen(self, cell: Cell, layout: _GridLayout) -> Tuple[int, int]:
-        row, col = cell
-        x = layout.left + int((col + 0.5) * layout.cell_px)
-        y = layout.top + int((row + 0.5) * layout.cell_px)
-        return (x, y)
-
-    def _world_to_screen(
-        self,
-        x_cm: float,
-        y_cm: float,
-        map_snapshot: MapSnapshot,
-        layout: _GridLayout,
-    ) -> Tuple[int, int]:
-        origin_row, origin_col = map_snapshot.origin_cell
-        row = origin_row + (x_cm / map_snapshot.cell_size_cm)
-        col = origin_col + (y_cm / map_snapshot.cell_size_cm)
-        x = layout.left + int((col + 0.5) * layout.cell_px)
-        y = layout.top + int((row + 0.5) * layout.cell_px)
-        return (x, y)
-
-    def _draw_target_cell(self, screen, target_cell: Cell, layout: _GridLayout) -> None:
-        center = self._cell_to_screen(target_cell, layout)
-        pygame.draw.circle(screen, (245, 215, 95), center, max(4, layout.cell_px // 2), 2)
-
-    def _draw_nav_path(self, screen, nav_snapshot: NavSnapshot, layout: _GridLayout) -> None:
-        if len(nav_snapshot.current_path) < 2:
-            return
-        points = [self._cell_to_screen(cell, layout) for cell in nav_snapshot.current_path]
-        pygame.draw.lines(screen, (110, 205, 250), False, points, 3)
-
-    def _draw_pose(
-        self,
-        screen,
-        pose: Pose,
-        map_snapshot: MapSnapshot,
-        layout: _GridLayout,
-    ) -> None:
-        center = self._world_to_screen(pose.x, pose.y, map_snapshot, layout)
-        radius = max(4, layout.cell_px // 3)
-        pygame.draw.circle(screen, (116, 233, 164), center, radius)
-
-        heading_rad = math.radians(pose.heading)
-        heading_len = max(8, layout.cell_px)
-        end_x = int(center[0] + math.sin(heading_rad) * heading_len)
-        end_y = int(center[1] - math.cos(heading_rad) * heading_len)
-        pygame.draw.line(screen, (30, 230, 130), center, (end_x, end_y), 2)

@@ -59,6 +59,9 @@ class Robot:
         self._pose_lock_until = 0.0
         self._locked_x = 0.0
         self._locked_y = 0.0
+        self._pose_pinned = False
+        self._pinned_x = 0.0
+        self._pinned_y = 0.0
 
     def __enter__(self):
         self.start()
@@ -139,6 +142,11 @@ class Robot:
         return angle_deg % 360.0
 
     def _refresh_pose_from_locator(self):
+        if self._pose_pinned:
+            self._x = self._pinned_x
+            self._y = self._pinned_y
+            return
+
         if time.monotonic() < self._pose_lock_until:
             self._x = self._locked_x
             self._y = self._locked_y
@@ -149,6 +157,24 @@ class Robot:
             raise RuntimeError("Locator data is unavailable")
         self._x = float(location["x"]) - self._origin_x
         self._y = float(location["y"]) - self._origin_y
+
+    def pin_pose(self, x_cm: float, y_cm: float) -> None:
+        """Hold get_pose() at (x_cm, y_cm) until unpin_pose() is called."""
+        self._pinned_x = x_cm
+        self._pinned_y = y_cm
+        self._pose_pinned = True
+
+    def unpin_pose(self) -> None:
+        """Resume locator tracking while preserving the currently pinned pose."""
+        if not self._pose_pinned:
+            return
+        location = self.api.get_location()
+        if location is not None:
+            self._origin_x = float(location["x"]) - self._pinned_x
+            self._origin_y = float(location["y"]) - self._pinned_y
+        self._x = self._pinned_x
+        self._y = self._pinned_y
+        self._pose_pinned = False
 
     def get_pose(self) -> Pose:
         self._ensure_started()

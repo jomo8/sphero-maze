@@ -12,14 +12,13 @@ their own handler while they're in charge.
 """
 
 import heapq
-import math
 import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Dict, List, Optional, Tuple
 
-from explore import ROBOT_RADIUS_CM, ROTATION_SETTLE_S, heading_toward
+from explore import ROTATION_SETTLE_S, heading_toward, mark_collision_wall
 from mapping import CELL_SIZE_CM
 
 
@@ -181,15 +180,12 @@ class Navigator:
         An unexpected collision means the map was wrong: a cell we thought
         was free is actually a wall. Mark it and trigger a replan.
         """
+        # Robot._dispatch_collision already debounced and locked the pose
+        # for collision_position_lock_s, so robot.get_pose() returns the
+        # impact-time pose.
         pose = self.robot.get_pose()
-        heading_rad = math.radians(pose.heading)
-
-        # Same impact-cell estimate as explore.py
-        impact_x = pose.x + ROBOT_RADIUS_CM * math.sin(heading_rad)
-        impact_y = pose.y + ROBOT_RADIUS_CM * math.cos(heading_rad)
-
-        impact_cell = self.mapper.world_to_cell(impact_x, impact_y)
-        self.mapper.mark_occupied(impact_cell)
+        mark_collision_wall(self.mapper, pose)
+        self.robot.pin_pose(pose.x, pose.y)
 
         with self._lock:
             self._collision_flag = True
@@ -262,6 +258,7 @@ class Navigator:
                 self._state = NavState.DRIVING
 
             # Execute the plan
+            self.robot.unpin_pose()
             result = self._follow_path(plan.path)
 
             if result == DriveResult.ARRIVED:
