@@ -24,7 +24,7 @@ from mapping import CELL_SIZE_CM
 
 # --- Navigation tuning ---
 
-MAX_PLAN_ATTEMPTS = 3           # initial plan + 2 replans after collisions
+MAX_PLAN_ATTEMPTS = 10          # initial plan + 9 replans after collisions
 MAX_PLAN_EXPANSIONS = 5000      # A* safety cap for runaway search
 
 

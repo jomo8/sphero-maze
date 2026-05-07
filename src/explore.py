@@ -262,8 +262,6 @@ class Explorer:
 
     def _recover_from_collision(self):
         """After a collision: back up, rotate 90 deg CW, then let run() resume."""
-        pose = self.get_pose()
-        self.robot.pin_pose(pose.x, pose.y)
         with self._lock:
             self._state = ExploreState.RECOVERING
 
@@ -289,7 +287,6 @@ class Explorer:
         # Clear any stale collision flag so a previous bonk doesn't end this
         # forward leg before it even starts.
         self._check_collision_flag()
-        self.robot.unpin_pose()
 
         start_pose = self.get_pose()
         self.mapper.mark_free(self.mapper.world_to_cell(start_pose.x, start_pose.y))
