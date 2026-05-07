@@ -52,6 +52,10 @@ class MapUI:
         self._clock = pygame.time.Clock()
         self._running = True
 
+    def set_phase_name(self, name: str) -> None:
+        self._phase_name = name
+        pygame.display.set_caption(f"Session - {name}")
+
     def close(self) -> None:
         pygame.quit()
         self._running = False
@@ -68,13 +72,17 @@ class MapUI:
         nav_snapshot: Optional["NavSnapshot"] = None,
         goal_cell: Optional[Cell] = None,
         fps: int = 30,
+        on_stop=None,
         on_event=None,
     ) -> bool:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self._running = False
             elif event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_q):
-                self._running = False
+                if on_stop is not None:
+                    on_stop()
+                else:
+                    self._running = False
             elif on_event:
                 on_event(event)
 

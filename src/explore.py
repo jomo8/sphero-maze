@@ -1,11 +1,9 @@
 """
-explore.py -- Reactive bonk-and-turn maze exploration for a Sphero robot.
+explore.py -- Frontier-based maze exploration for a Sphero robot.
 
-The Explorer drives the Sphero forward continuously and only changes
-direction in response to a real, sensed collision. On collision it backs
-up a short distance, rotates POST_COLLISION_ROTATION_DEG clockwise, then
-resumes forward motion. Cells the robot rolls over are marked free in
-the Mapper; collision points are marked occupied.
+The Explorer repeatedly selects reachable frontier cells, plans to them
+with A*, and drives those paths one cell at a time. Cells the robot rolls
+over are marked free in the Mapper; collision points are marked occupied.
 
 The Explorer drives the Sphero through the Robot wrapper from robot.py,
 so collision detection, pose tracking, and stop semantics stay in one
@@ -29,16 +27,15 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional, Tuple
 
+from mapping import CELL_SIZE_CM
 from robot import Pose, Robot
 
 
 # --- Tuning constants (calibrate these for your robot and maze) ---
 
-BACKUP_DISTANCE_CM = 5.0           # reverse distance after a collision
 ROTATION_SETTLE_S = 0.3            # pause after set_heading so it takes effect
 POSE_SAMPLE_INTERVAL_S = 0.05      # 20 Hz pose polling
 ROBOT_RADIUS_CM = 3.5              # ~half the Sphero's diameter
-POST_COLLISION_ROTATION_DEG = 90   # CW rotation after each detected collision
 
 # Stall detection -- catches the case where the Sphero is grinding gently
 # against a wall hard enough to stop moving but not hard enough to trip the
@@ -47,9 +44,8 @@ POST_COLLISION_ROTATION_DEG = 90   # CW rotation after each detected collision
 STALL_TIMEOUT_S = 2.0
 STALL_DISTANCE_CM = 2.0
 
-# Stop conditions -- exploration ends when ANY of these triggers
-MIN_COVERAGE = 0.85
-MAX_RUNTIME_S = 300
+IDLE_RETRY_INTERVAL_S = 1.0
+MAX_FRONTIER_COLLISIONS = 2
 
 
 Cell = Tuple[int, int]
@@ -99,6 +95,9 @@ def mark_collision_wall(mapper, pose: Pose) -> Cell:
     return impact_cell
 
 
+from navigation import plan_path
+
+
 class ExploreState(Enum):
     IDLE = auto()
     SEEKING = auto()
@@ -107,6 +106,7 @@ class ExploreState(Enum):
 
 
 class DriveResult(Enum):
+    ARRIVED = auto()
     COLLIDED = auto()
     TIMED_OUT = auto()
 
@@ -153,6 +153,7 @@ class Explorer:
         # the sensor is unavailable.
         self._distance_traveled_cm = 0.0
         self._last_tracked_pose: Optional[Pose] = None
+        self._stop_event = threading.Event()
 
     # ----- Setup -----
 
@@ -164,6 +165,9 @@ class Explorer:
         into that dispatcher; nothing else needs touching.
         """
         self.robot.set_collision_callback(self._on_collision)
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
 
     # ----- Pose and distance (from Sphero's built-in encoders) -----
 
@@ -229,97 +233,77 @@ class Explorer:
         # Give the internal gimbal time to settle before the next command
         time.sleep(ROTATION_SETTLE_S)
 
-    def _rotate_by(self, delta_deg: float):
-        new_heading = self.get_pose().heading + delta_deg
-        self._rotate_to(new_heading)
+    def _pick_frontier(self) -> Optional[Cell]:
+        frontiers = self.mapper.get_frontiers()
+        if not frontiers:
+            return None
 
-    def _continuous_drive(self) -> None:
-        """
-        Body of the drive-worker thread. Runs Robot.move_forward(0), which
-        rolls forward at Robot.speed until either:
-          * Robot._dispatch_collision fires and calls Robot.stop()
-            (collision stops the motors and trips _stop_requested), or
-          * the explorer thread calls self.robot.stop() itself (arrival
-            or timeout).
-        """
-        try:
-            self.robot.move_forward(0)
-        except RuntimeError:
-            # Locator/distance sensor can blink out during teardown; swallow
-            # and let the explorer loop handle it via its own timeout.
-            pass
+        pose = self.get_pose()
+        current_cell = self.mapper.world_to_cell(pose.x, pose.y)
 
-    def _backup(self) -> None:
-        """Reverse a short distance without changing our final heading."""
-        # Robot.move_forward handles negative distances by rolling backward
-        # while keeping the heading pinned, so there's no need to flip 180.
-        try:
-            self.robot.move_forward(-BACKUP_DISTANCE_CM)
-        except RuntimeError:
-            # Best effort: if the distance sensor is missing we just skip
-            # the backup and let the recovery rotation still happen.
-            pass
+        best_target: Optional[Cell] = None
+        best_path_len: Optional[int] = None
+        for frontier in frontiers:
+            plan = plan_path(self.mapper, current_cell, frontier)
+            if not plan.success or not plan.path:
+                continue
+            path_len = len(plan.path)
+            if best_path_len is None or path_len < best_path_len:
+                best_path_len = path_len
+                best_target = frontier
+        return best_target
 
-    def _recover_from_collision(self):
-        """After a collision: back up, rotate 90 deg CW, then let run() resume."""
-        with self._lock:
-            self._state = ExploreState.RECOVERING
+    def _drive_along_path(self, path) -> DriveResult:
+        waypoints = path[1:]
+        if not waypoints:
+            return DriveResult.ARRIVED
 
-        self._backup()
-        self._rotate_by(POST_COLLISION_ROTATION_DEG)
+        for waypoint in waypoints:
+            if self._stop_event.is_set():
+                self.robot.stop()
+                return DriveResult.TIMED_OUT
 
-    # ----- Drive-until-collision primitive -----
+            target_x, target_y = self.mapper.cell_to_world(waypoint)
+            pose = self.get_pose()
+            desired_heading = heading_toward(pose.x, pose.y, target_x, target_y)
+            self.robot.set_heading(desired_heading)
+            time.sleep(ROTATION_SETTLE_S)
 
-    def _drive_until_event(self) -> DriveResult:
-        """Drive forward continuously until a collision fires or we should stop.
+            # Clear stale collision flag from a prior segment before driving.
+            self._check_collision_flag()
 
-        Three things can end this forward leg:
-          * a real accelerometer collision (Robot dispatches -> our flag),
-          * a stall (no measurable pose movement within STALL_TIMEOUT_S --
-            treated as a soft collision so the same recovery flow runs),
-          * the explorer's own MIN_COVERAGE / MAX_RUNTIME_S stop conditions.
+            segment_state = {"error": None}
 
-        Cells the robot rolls through are folded into the free-space map
-        as we go. No heading commands are issued here -- the only direction
-        change in the explore phase happens in _recover_from_collision
-        after this returns DriveResult.COLLIDED.
-        """
-        # Clear any stale collision flag so a previous bonk doesn't end this
-        # forward leg before it even starts.
-        self._check_collision_flag()
+            def _move_one_cell():
+                try:
+                    self.robot.move_forward(CELL_SIZE_CM)
+                except RuntimeError as exc:
+                    segment_state["error"] = exc
 
-        start_pose = self.get_pose()
-        self.mapper.mark_free(self.mapper.world_to_cell(start_pose.x, start_pose.y))
-        with self._lock:
-            self._last_tracked_pose = start_pose
+            drive_thread = threading.Thread(target=_move_one_cell, daemon=True)
+            drive_thread.start()
 
-        # Stall-detection state: anchor pose + when we last saw the robot
-        # move further than STALL_DISTANCE_CM from that anchor.
-        stall_anchor_pose = start_pose
-        stall_anchor_time = time.time()
+            start_pose = self.get_pose()
+            self.mapper.mark_free(self.mapper.world_to_cell(start_pose.x, start_pose.y))
+            with self._lock:
+                self._last_tracked_pose = start_pose
 
-        drive_thread = threading.Thread(target=self._continuous_drive, daemon=True)
-        drive_thread.start()
+            stall_anchor_pose = start_pose
+            stall_anchor_time = time.time()
 
-        result = DriveResult.TIMED_OUT
-        try:
-            while True:
+            while drive_thread.is_alive():
+                if self._stop_event.is_set():
+                    self.robot.stop()
+                    drive_thread.join(timeout=1.0)
+                    return DriveResult.TIMED_OUT
+
                 if self._check_collision_flag():
-                    result = DriveResult.COLLIDED
-                    break
-
-                if self._should_stop():
-                    result = DriveResult.TIMED_OUT
-                    break
+                    self.robot.stop()
+                    drive_thread.join(timeout=1.0)
+                    return DriveResult.COLLIDED
 
                 pose = self.get_pose()
                 self._integrate_distance(pose)
-
-                # Mark the cell under the robot every tick. The longer the
-                # robot dwells in a cell, the more negative evidence we
-                # accumulate -- log-odds is clamped at -L_MAX so this can't
-                # run away. This is what makes "drove through this cell N
-                # times" visibly more confident than "drove through once".
                 self.mapper.mark_free(self.mapper.world_to_cell(pose.x, pose.y))
 
                 moved = math.hypot(
@@ -330,57 +314,77 @@ class Explorer:
                     stall_anchor_pose = pose
                     stall_anchor_time = time.time()
                 elif time.time() - stall_anchor_time > STALL_TIMEOUT_S:
-                    # Soft collision: assume there's a wall in front of us.
-                    # Mark it, bump the counter, stamp the flash cell, then
-                    # fall through to the normal recovery via COLLIDED.
                     impact_cell = mark_collision_wall(self.mapper, pose)
                     with self._lock:
                         self._collision_count += 1
                         self._last_collision_cell = impact_cell
                         self._last_collision_time = time.monotonic()
-                    result = DriveResult.COLLIDED
-                    break
+                    self.robot.stop()
+                    drive_thread.join(timeout=1.0)
+                    return DriveResult.COLLIDED
 
                 time.sleep(POSE_SAMPLE_INTERVAL_S)
-        finally:
-            self.robot.stop()
+
             drive_thread.join(timeout=1.0)
 
-        return result
+            if segment_state["error"] is not None:
+                return DriveResult.TIMED_OUT
+
+            pose = self.get_pose()
+            self._integrate_distance(pose)
+            self.mapper.mark_free(self.mapper.world_to_cell(pose.x, pose.y))
+
+            if self._check_collision_flag():
+                return DriveResult.COLLIDED
+
+        return DriveResult.ARRIVED
 
     # ----- Main exploration loop -----
 
     def run(self):
-        """Bonk-and-turn exploration. Blocking; run from a thread.
-
-        The robot drives forward continuously. When a collision is detected,
-        it backs up and rotates POST_COLLISION_ROTATION_DEG clockwise, then
-        resumes forward motion. The only direction changes are reactions to
-        physical collisions.
-        """
+        """Frontier-based exploration. Blocking; run from a thread."""
+        self._stop_event.clear()
         self._start_time = time.time()
         with self._lock:
             self._state = ExploreState.SEEKING
             self._target_cell = None
 
-        while not self._should_stop():
-            result = self._drive_until_event()
-            if result == DriveResult.COLLIDED:
-                self._recover_from_collision()
-            # TIMED_OUT means _should_stop went True mid-drive; loop will
-            # exit on the next iteration check.
+        while not self._stop_event.is_set():
+            target = self._pick_frontier()
+            if target is None:
+                with self._lock:
+                    self._target_cell = None
+                time.sleep(IDLE_RETRY_INTERVAL_S)
+                continue
+
+            with self._lock:
+                self._target_cell = target
+
+            collisions_on_target = 0
+            arrived = False
+            while (
+                not arrived
+                and collisions_on_target < MAX_FRONTIER_COLLISIONS
+                and not self._stop_event.is_set()
+            ):
+                pose = self.get_pose()
+                current_cell = self.mapper.world_to_cell(pose.x, pose.y)
+                plan = plan_path(self.mapper, current_cell, target)
+                if not plan.success:
+                    break
+
+                result = self._drive_along_path(plan.path)
+                if result == DriveResult.ARRIVED:
+                    arrived = True
+                elif result == DriveResult.COLLIDED:
+                    collisions_on_target += 1
+                else:
+                    break
 
         self.robot.stop()
         with self._lock:
             self._state = ExploreState.DONE
             self._target_cell = None
-
-    def _should_stop(self) -> bool:
-        if time.time() - self._start_time > MAX_RUNTIME_S:
-            return True
-        if self.mapper.coverage() >= MIN_COVERAGE:
-            return True
-        return False
 
     # ----- UI introspection -----
 

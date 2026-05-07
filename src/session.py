@@ -192,6 +192,8 @@ class Session:
 
         print(f"[Session] Connecting to Sphero {self.toy_name}...", flush=True)
         with _scanner_toy_name(self.toy_name), Robot() as robot:
+            ui = MapUI("EXPLORE")
+            ui.init()
             mapper = Mapper(
                 height=self.map_height_cells,
                 width=self.map_width_cells,
@@ -202,26 +204,37 @@ class Session:
             navigator = Navigator(robot, mapper)
             explorer.register()
 
-            self._run_with_live_ui(
-                phase_name="EXPLORE",
-                robot=robot,
-                worker=explorer.run,
-                snapshot_fn=lambda: (mapper.snapshot(), explorer.snapshot(), None),
-                goal_cell=goal_cell,
-            )
+            nav_success = None
+            try:
+                self._run_with_live_ui(
+                    phase_name="EXPLORE",
+                    ui=ui,
+                    robot=robot,
+                    worker=explorer.run,
+                    snapshot_fn=lambda: (mapper.snapshot(), explorer.snapshot(), None),
+                    goal_cell=goal_cell,
+                    on_stop=explorer.request_stop,
+                )
+                if not ui.running:
+                    return
 
-            nav_success = self._run_with_live_ui(
-                phase_name="NAVIGATE",
-                robot=robot,
-                worker=lambda: navigator.navigate_to(goal_cell),
-                snapshot_fn=lambda: (mapper.snapshot(), None, navigator.snapshot()),
-                goal_cell=goal_cell,
-            )
+                nav_success = self._run_with_live_ui(
+                    phase_name="NAVIGATE",
+                    ui=ui,
+                    robot=robot,
+                    worker=lambda: navigator.navigate_to(goal_cell),
+                    snapshot_fn=lambda: (mapper.snapshot(), None, navigator.snapshot()),
+                    goal_cell=goal_cell,
+                    on_stop=None,
+                )
+            finally:
+                ui.close()
 
-        print(
-            f"[Session] Navigation {'succeeded' if nav_success else 'failed'} to goal {goal_cell}",
-            flush=True,
-        )
+        if nav_success is not None:
+            print(
+                f"[Session] Navigation {'succeeded' if nav_success else 'failed'} to goal {goal_cell}",
+                flush=True,
+            )
 
     def _prompt_goal_cell(self, default_cell: Cell) -> Cell:
         while True:
@@ -256,6 +269,7 @@ class Session:
     def _run_with_live_ui(
         self,
         phase_name: str,
+        ui: MapUI,
         robot: Robot,
         worker: Callable[[], object],
         snapshot_fn: Callable[
@@ -263,6 +277,7 @@ class Session:
             Tuple[MapSnapshot, Optional[ExplorerSnapshot], Optional[NavSnapshot]],
         ],
         goal_cell: Optional[Cell] = None,
+        on_stop: Optional[Callable[[], None]] = None,
     ):
         result_box = {"value": None, "error": None}
 
@@ -274,9 +289,7 @@ class Session:
 
         worker_thread = threading.Thread(target=worker_wrapper, daemon=True)
         worker_thread.start()
-
-        ui = MapUI(phase_name)
-        ui.init()
+        ui.set_phase_name(phase_name)
 
         user_closed = False
         try:
@@ -291,6 +304,7 @@ class Session:
                     nav_snapshot=nav_snapshot,
                     goal_cell=goal_cell,
                     fps=60,
+                    on_stop=on_stop,
                 ):
                     user_closed = True
                     break
@@ -299,8 +313,9 @@ class Session:
         finally:
             if user_closed:
                 robot.stop()
+                if on_stop is not None:
+                    on_stop()
             worker_thread.join(timeout=1.0)
-            ui.close()
 
         if result_box["error"] is not None:
             raise result_box["error"]
