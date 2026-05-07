@@ -95,11 +95,12 @@ class MapUI:
         return True
 
     def _update_viewport(self, snapshot: MapSnapshot, goal_cell: Optional[Cell]) -> None:
+        # Anchor on origin so the start corner stays visible regardless of goal.
+        # goal_cell is intentionally unused; kept in the signature to avoid
+        # touching the call site in tick().
         origin_row, origin_col = snapshot.origin_cell
-        anchor_row, anchor_col = (goal_cell if goal_cell is not None else (origin_row, origin_col))
-
-        self._x_start = anchor_row - _ORIGIN_MARGIN
-        self._y_start = anchor_col - _ORIGIN_MARGIN
+        self._x_start = origin_row - _ORIGIN_MARGIN
+        self._y_start = origin_col - _ORIGIN_MARGIN
 
     def _render(
         self,
