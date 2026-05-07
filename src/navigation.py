@@ -19,7 +19,7 @@ from enum import Enum, auto
 from typing import Dict, List, Optional, Tuple
 
 from explore import ROTATION_SETTLE_S, heading_toward, mark_collision_wall
-from mapping import CELL_SIZE_CM
+from mapping import CELL_SIZE_CM, CellClass
 
 
 # --- Navigation tuning ---
@@ -73,7 +73,7 @@ def manhattan(a: Cell, b: Cell) -> int:
     return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
 
-def plan_path(mapper, start: Cell, goal: Cell) -> PlanResult:
+def plan_path(mapper, start: Cell, goal: Cell, inflate: bool = True) -> PlanResult:
     """
     A* on mapper.get_inflated_grid() with a Manhattan heuristic.
 
@@ -81,8 +81,14 @@ def plan_path(mapper, start: Cell, goal: Cell) -> PlanResult:
     always treated as traversable even if it's been inflated -- the
     robot is already there, and we need to let it leave.
     """
-    # Snapshot the inflated grid once; we don't want to rebuild it per expansion
-    blocked = mapper.get_inflated_grid()
+    if inflate:
+        blocked = mapper.get_inflated_grid()
+    else:
+        # Raw occupancy: only confidently-occupied cells block. Used by the
+        # explorer, which lives inside wall inflation zones after collisions
+        # and would otherwise stall when every neighbor is "blocked".
+        snapshot = mapper.snapshot()
+        blocked = snapshot.classification == int(CellClass.OCCUPIED)
     height, width = blocked.shape
 
     # Bounds + goal reachability checks
@@ -90,11 +96,17 @@ def plan_path(mapper, start: Cell, goal: Cell) -> PlanResult:
         return PlanResult()
     if not _in_bounds(goal, height, width):
         return PlanResult()
-    if blocked[goal]:
-        return PlanResult()  # goal sits inside (or too close to) a wall
+    # An OCCUPIED goal is a real wall and is genuinely unreachable.
+    # A merely-inflated goal (FREE cell near a wall) is fine to plan to:
+    # we trust the classification and let the existing collision-handling
+    # pipeline catch any actual contact during execution.
+    if mapper.is_occupied(goal):
+        return PlanResult()
 
-    # Allow leaving the start cell even if it's in an inflated zone
+    # Allow leaving the start cell, and arriving at the goal cell, even
+    # if either falls in the inflation zone of a wall.
     blocked[start] = False
+    blocked[goal] = False
 
     # Priority queue entries: (f_score, g_score, cell)
     open_heap: List[Tuple[int, int, Cell]] = []
