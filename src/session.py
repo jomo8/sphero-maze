@@ -174,8 +174,8 @@ Cell = Tuple[int, int]
 class Session:
     def __init__(
         self,
-        map_height_cells: int = 41,
-        map_width_cells: int = 41,
+        map_height_cells: int = 25,
+        map_width_cells: int = 25,
         cell_size_cm: float = CELL_SIZE_CM,
         toy_name: str = DEFAULT_TOY_NAME,
     ):
@@ -185,8 +185,8 @@ class Session:
         self.toy_name = toy_name
 
     def run(self) -> None:
-        origin_cell = (self.map_height_cells // 2, self.map_width_cells // 2)
-        goal_cell = self._prompt_goal_cell(origin_cell)
+        origin_cell = (0, 0)
+        goal_cell = self._prompt_goal_cell((24, 24))
 
         _install_collision_helper_guard()
 
