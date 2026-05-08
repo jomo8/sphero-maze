@@ -12,6 +12,7 @@ their own handler while they're in charge.
 """
 
 import heapq
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from mapping import CELL_SIZE_CM, CellClass
 
 MAX_PLAN_ATTEMPTS = 10          # initial plan + 9 replans after collisions
 MAX_PLAN_EXPANSIONS = 5000      # A* safety cap for runaway search
+MIN_LEG_PROGRESS_CM = 2.5       # half a cell at 5 cm/cell
 
 
 Cell = Tuple[int, int]
@@ -226,9 +228,26 @@ class Navigator:
 
         # Clear any stale flag, then drive one cell
         self._consume_collision_flag()
+        pose_before = self.robot.get_pose()
         self.robot.move_forward(CELL_SIZE_CM)
 
         if self._consume_collision_flag():
+            return DriveResult.COLLIDED
+
+        # Silent-grinding guard: move_forward can return claiming success even
+        # when the Sphero physically didn't move (gentle wall contact too soft
+        # to fire the accelerometer collision). Compare pose before/after; if
+        # progress is below half a cell, treat as a collision.
+        pose_after = self.robot.get_pose()
+        dx = pose_after.x - pose_before.x
+        dy = pose_after.y - pose_before.y
+        leg_progress = math.hypot(dx, dy)
+        if leg_progress < MIN_LEG_PROGRESS_CM:
+            # The collision callback didn't fire, so we have to mark the wall
+            # and pin the pose ourselves -- otherwise the next replan will hit
+            # the same silent grind on the same cell forever.
+            mark_collision_wall(self.mapper, pose_after)
+            self.robot.pin_pose(pose_after.x, pose_after.y)
             return DriveResult.COLLIDED
         return DriveResult.ARRIVED
 
