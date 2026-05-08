@@ -1,4 +1,5 @@
 import math
+from enum import Enum, auto
 from typing import Optional, Tuple, TYPE_CHECKING
 
 import pygame
@@ -22,6 +23,13 @@ _VIEW_N = 26
 _ORIGIN_MARGIN = 3
 
 
+class UIMode(Enum):
+    EXPLORE = auto()
+    SELECT_GOAL = auto()
+    WAIT_FOR_REPLACE = auto()
+    NAVIGATE = auto()
+
+
 class MapUI:
     def __init__(self, phase_name: str):
         self._phase_name = phase_name
@@ -38,6 +46,7 @@ class MapUI:
 
         self._x_start = 0
         self._y_start = 0
+        self._mode: UIMode = UIMode.EXPLORE
 
     def init(self) -> None:
         pygame.init()
@@ -55,6 +64,12 @@ class MapUI:
     def set_phase_name(self, name: str) -> None:
         self._phase_name = name
         pygame.display.set_caption(f"Session - {name}")
+
+    def set_mode(self, mode: UIMode) -> None:
+        """Switch the UI to a new phase mode. Called by Session at phase
+        boundaries. The mode controls which event handlers and overlays
+        run inside tick()."""
+        self._mode = mode
 
     def close(self) -> None:
         pygame.quit()
