@@ -225,6 +225,10 @@ class Session:
                     # User exited during goal selection.
                     return
 
+                if not self._reposition_via_ui():
+                    # User exited during reposition.
+                    return
+
                 ui.set_mode(UIMode.NAVIGATE)
                 nav_success = self._run_with_live_ui(
                     phase_name="NAVIGATE",
@@ -288,6 +292,54 @@ class Session:
                 return None
 
         return goal_holder.get("cell")
+
+    def _reposition_via_ui(self) -> bool:
+        """Run the WAIT_FOR_REPLACE phase. Disables stabilization so the
+        user can physically reposition the Sphero, blocks until Enter is
+        pressed, then re-enables stabilization and resets pose to (0, 0)
+        so navigation starts from a clean origin.
+
+        Returns True on Enter, False if the user closed the UI."""
+        # Stabilization off so the ball goes limp for repositioning.
+        # Tolerate transient BLE failures here -- worst case the user
+        # has to fight the gimbal slightly while placing the ball.
+        try:
+            self.robot.api.set_stabilization(False)
+        except Exception as exc:
+            print(f"[Session] set_stabilization(False) failed: {exc}", flush=True)
+
+        confirmed_event = threading.Event()
+
+        def on_replace_confirmed() -> None:
+            confirmed_event.set()
+
+        self.ui.set_phase_name("WAIT_FOR_REPLACE")
+        self.ui.set_mode(
+            UIMode.WAIT_FOR_REPLACE,
+            on_replace_confirmed=on_replace_confirmed,
+        )
+
+        # Drive the tick loop until the user presses Enter or closes the UI.
+        while not confirmed_event.is_set():
+            if not self.ui.tick(
+                snapshot=self.mapper.snapshot(),
+                pose=self.robot.get_pose(),
+                explorer_snapshot=None,
+                nav_snapshot=None,
+                goal_cell=None,
+                fps=30,
+                on_stop=None,
+                on_event=None,
+            ):
+                # User closed the UI before pressing Enter.
+                return False
+
+        # User pressed Enter. Re-enable stabilization and reset pose to (0, 0).
+        # Failure here is fatal -- nav cannot run without stabilization.
+        self.robot.api.set_stabilization(True)
+        self.robot.set_heading(0)
+        self.robot.reset_pose()
+        return True
 
     def _run_with_live_ui(
         self,

@@ -54,6 +54,8 @@ class MapUI:
         self._banner_text: str = ""
         self._on_goal_confirmed: Optional[Callable[[Cell], None]] = None
         self._is_path_feasible: Optional[Callable[[Cell], bool]] = None
+        # WAIT_FOR_REPLACE state
+        self._on_replace_confirmed: Optional[Callable[[], None]] = None
 
     def init(self) -> None:
         pygame.init()
@@ -78,6 +80,7 @@ class MapUI:
         *,
         on_goal_confirmed: Optional[Callable[[Cell], None]] = None,
         is_path_feasible: Optional[Callable[[Cell], bool]] = None,
+        on_replace_confirmed: Optional[Callable[[], None]] = None,
     ) -> None:
         """Switch the UI to a new phase mode. Called by Session at phase
         boundaries. The mode controls which event handlers and overlays
@@ -86,13 +89,21 @@ class MapUI:
         self._mode = mode
         self._on_goal_confirmed = on_goal_confirmed
         self._is_path_feasible = is_path_feasible
-        # Reset per-mode UI state so a previous SELECT_GOAL session
-        # doesn't leak into the new mode.
+        self._on_replace_confirmed = on_replace_confirmed
+        # Reset per-mode UI state so a previous mode doesn't leak into
+        # the new one. _confirmed_goal is preserved into WAIT_FOR_REPLACE
+        # so the user still sees the goal ring while repositioning.
         self._hover_cell = None
         self._pending_goal = None
-        self._confirmed_goal = None
+        if mode != UIMode.WAIT_FOR_REPLACE:
+            self._confirmed_goal = None
         if mode == UIMode.SELECT_GOAL:
             self._banner_text = "Click a goal cell, press Enter to confirm"
+        elif mode == UIMode.WAIT_FOR_REPLACE:
+            self._banner_text = (
+                "Place Sphero at start, facing original direction. "
+                "Press Enter to begin navigation."
+            )
         else:
             self._banner_text = ""
 
@@ -149,6 +160,11 @@ class MapUI:
                             self._banner_text = "No path to goal - pick a different cell"
                             self._pending_goal = None
                     continue
+            elif self._mode == UIMode.WAIT_FOR_REPLACE:
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_RETURN:
+                    if self._on_replace_confirmed is not None:
+                        self._on_replace_confirmed()
+                    continue
 
             if on_event:
                 on_event(event)
@@ -188,7 +204,7 @@ class MapUI:
             self._draw_target_cell(goal_cell, color=(255, 160, 80))
         if pose is not None:
             self._draw_robot(snapshot, pose)
-        if self._mode == UIMode.SELECT_GOAL:
+        if self._mode in (UIMode.SELECT_GOAL, UIMode.WAIT_FOR_REPLACE):
             self._draw_select_goal_overlays()
         self._draw_panel(snapshot, pose, explorer_snapshot, nav_snapshot, goal_cell)
         self._draw_banner()
