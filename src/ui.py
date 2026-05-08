@@ -1,10 +1,10 @@
 import math
 from enum import Enum, auto
-from typing import Optional, Tuple, TYPE_CHECKING
+from typing import Callable, Optional, Tuple, TYPE_CHECKING
 
 import pygame
 
-from mapping import MapSnapshot
+from mapping import CellClass, MapSnapshot
 from robot import Pose
 
 if TYPE_CHECKING:
@@ -47,6 +47,13 @@ class MapUI:
         self._x_start = 0
         self._y_start = 0
         self._mode: UIMode = UIMode.EXPLORE
+        # SELECT_GOAL state
+        self._hover_cell: Optional[Cell] = None
+        self._pending_goal: Optional[Cell] = None
+        self._confirmed_goal: Optional[Cell] = None
+        self._banner_text: str = ""
+        self._on_goal_confirmed: Optional[Callable[[Cell], None]] = None
+        self._is_path_feasible: Optional[Callable[[Cell], bool]] = None
 
     def init(self) -> None:
         pygame.init()
@@ -65,11 +72,29 @@ class MapUI:
         self._phase_name = name
         pygame.display.set_caption(f"Session - {name}")
 
-    def set_mode(self, mode: UIMode) -> None:
+    def set_mode(
+        self,
+        mode: UIMode,
+        *,
+        on_goal_confirmed: Optional[Callable[[Cell], None]] = None,
+        is_path_feasible: Optional[Callable[[Cell], bool]] = None,
+    ) -> None:
         """Switch the UI to a new phase mode. Called by Session at phase
         boundaries. The mode controls which event handlers and overlays
-        run inside tick()."""
+        run inside tick(). For SELECT_GOAL, callers must pass both
+        callbacks; for other modes, the callbacks are ignored."""
         self._mode = mode
+        self._on_goal_confirmed = on_goal_confirmed
+        self._is_path_feasible = is_path_feasible
+        # Reset per-mode UI state so a previous SELECT_GOAL session
+        # doesn't leak into the new mode.
+        self._hover_cell = None
+        self._pending_goal = None
+        self._confirmed_goal = None
+        if mode == UIMode.SELECT_GOAL:
+            self._banner_text = "Click a goal cell, press Enter to confirm"
+        else:
+            self._banner_text = ""
 
     def close(self) -> None:
         pygame.quit()
@@ -93,12 +118,39 @@ class MapUI:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self._running = False
+                continue
             elif event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_q):
                 if on_stop is not None:
                     on_stop()
                 else:
                     self._running = False
-            elif on_event:
+                continue
+            elif self._mode == UIMode.SELECT_GOAL:
+                if event.type == pygame.MOUSEMOTION:
+                    cell = self._screen_to_cell(event.pos[0], event.pos[1], snapshot)
+                    if cell is not None and self._is_eligible_cell(cell, snapshot):
+                        self._hover_cell = cell
+                    else:
+                        self._hover_cell = None
+                    continue
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    cell = self._screen_to_cell(event.pos[0], event.pos[1], snapshot)
+                    if cell is not None and self._is_eligible_cell(cell, snapshot):
+                        self._pending_goal = cell
+                    # Clicks on ineligible cells are silently ignored.
+                    continue
+                elif event.type == pygame.KEYDOWN and event.key == pygame.K_RETURN:
+                    if self._pending_goal is not None and self._is_path_feasible is not None:
+                        if self._is_path_feasible(self._pending_goal):
+                            self._confirmed_goal = self._pending_goal
+                            if self._on_goal_confirmed is not None:
+                                self._on_goal_confirmed(self._confirmed_goal)
+                        else:
+                            self._banner_text = "No path to goal - pick a different cell"
+                            self._pending_goal = None
+                    continue
+
+            if on_event:
                 on_event(event)
 
         if not self._running:
@@ -136,7 +188,10 @@ class MapUI:
             self._draw_target_cell(goal_cell, color=(255, 160, 80))
         if pose is not None:
             self._draw_robot(snapshot, pose)
+        if self._mode == UIMode.SELECT_GOAL:
+            self._draw_select_goal_overlays()
         self._draw_panel(snapshot, pose, explorer_snapshot, nav_snapshot, goal_cell)
+        self._draw_banner()
         pygame.display.flip()
 
     def _draw_map(self, snapshot: MapSnapshot) -> None:
@@ -186,6 +241,43 @@ class MapUI:
         sy = self._map_top + int(round((vy + 0.5) * self._cell_px))
         return (sx, sy)
 
+    def _screen_to_cell(
+        self, mouse_x: int, mouse_y: int, snapshot: MapSnapshot
+    ) -> Optional[Cell]:
+        """Inverse of _cell_to_screen. Returns the cell under the cursor,
+        or None if the cursor is outside the map area or outside the grid.
+        Must mirror _cell_to_screen's transformations exactly."""
+        # Outside map viewport (includes side panel).
+        if not (
+            self._map_left <= mouse_x < self._map_left + self._map_px
+            and self._map_top <= mouse_y < self._map_top + self._map_px
+        ):
+            return None
+
+        # Map pixel -> viewport cell coordinates.
+        vx = int((mouse_x - self._map_left) // self._cell_px)
+        vy = int((mouse_y - self._map_top) // self._cell_px)
+
+        # Invert viewport transforms used by _cell_to_screen.
+        row = self._x_start + vx
+        col = (self._y_start + _VIEW_N - 1) - vy
+
+        height, width = snapshot.grid_shape
+        if not (0 <= row < height and 0 <= col < width):
+            return None
+        return (row, col)
+
+    def _is_eligible_cell(self, cell: Cell, snapshot: MapSnapshot) -> bool:
+        """A cell is eligible as a goal if it's in bounds and not OCCUPIED.
+        FREE and UNKNOWN are both valid (UNKNOWN is allowed because the
+        user may want to pick goals in unexplored territory; the path-
+        feasibility check at confirm time catches unreachable goals)."""
+        row, col = cell
+        height, width = snapshot.grid_shape
+        if not (0 <= row < height and 0 <= col < width):
+            return False
+        return snapshot.classification[row, col] != int(CellClass.OCCUPIED)
+
     def _world_to_screen(
         self,
         snapshot: MapSnapshot,
@@ -210,6 +302,43 @@ class MapUI:
         if center is None:
             return
         pygame.draw.circle(self._screen, color, center, max(4, self._cell_px // 2), 2)
+
+    def _draw_select_goal_overlays(self) -> None:
+        """Render hover highlight, pending goal ring, and confirmed goal
+        ring for SELECT_GOAL mode. Each is a no-op if the corresponding
+        cell is None."""
+        # Hover: translucent fill.
+        if self._hover_cell is not None:
+            center = self._cell_to_screen(self._hover_cell)
+            if center is not None:
+                hover_surf = pygame.Surface((self._cell_px, self._cell_px), pygame.SRCALPHA)
+                hover_surf.fill((255, 255, 255, 80))
+                self._screen.blit(
+                    hover_surf,
+                    (center[0] - self._cell_px // 2, center[1] - self._cell_px // 2),
+                )
+        # Pending: cyan ring.
+        if self._pending_goal is not None:
+            center = self._cell_to_screen(self._pending_goal)
+            if center is not None:
+                pygame.draw.circle(
+                    self._screen,
+                    (0, 200, 255),
+                    center,
+                    self._cell_px // 2 + 2,
+                    width=2,
+                )
+        # Confirmed: orange ring.
+        if self._confirmed_goal is not None:
+            center = self._cell_to_screen(self._confirmed_goal)
+            if center is not None:
+                pygame.draw.circle(
+                    self._screen,
+                    (255, 140, 0),
+                    center,
+                    self._cell_px // 2 + 2,
+                    width=2,
+                )
 
     def _draw_nav_path(self, nav_snapshot: "NavSnapshot") -> None:
         if len(nav_snapshot.current_path) < 2:
@@ -236,6 +365,34 @@ class MapUI:
             2,
         )
         pygame.draw.circle(self._screen, (110, 230, 160), center, _ROBOT_RADIUS)
+
+    def _draw_banner(self) -> None:
+        """Render self._banner_text at the top of the screen.
+        No-op if banner_text is empty."""
+        if not self._banner_text:
+            return
+
+        font = self._font if self._font is not None else self._small_font
+        if font is None:
+            return
+        text_surf = font.render(self._banner_text, True, (255, 255, 255))
+        text_rect = text_surf.get_rect()
+
+        # Banner spans full window width, anchored at top.
+        banner_height = text_rect.height + 16
+        banner_rect = pygame.Rect(0, 0, self._screen.get_width(), banner_height)
+
+        # Semi-transparent dark background.
+        overlay = pygame.Surface((banner_rect.width, banner_rect.height), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 180))
+        self._screen.blit(overlay, banner_rect.topleft)
+
+        # Center text horizontally and vertically inside the banner.
+        text_pos = (
+            (banner_rect.width - text_rect.width) // 2,
+            (banner_height - text_rect.height) // 2,
+        )
+        self._screen.blit(text_surf, text_pos)
 
     def _draw_panel(
         self,
