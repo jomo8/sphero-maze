@@ -4,7 +4,7 @@ import pkgutil
 import struct
 import threading
 from functools import partialmethod
-from typing import Callable, Iterator, Optional, Tuple
+from typing import Callable, Dict, Iterator, Optional, Tuple
 
 import spherov2.toy as _spherov2_toy_pkg
 from spherov2 import scanner
@@ -13,9 +13,9 @@ from spherov2.toy import Toy
 
 from explore import Explorer, ExplorerSnapshot
 from mapping import CELL_SIZE_CM, MapSnapshot, Mapper
-from navigation import Navigator, NavSnapshot
+from navigation import Navigator, NavSnapshot, plan_path
 from robot import Pose, Robot
-from ui import MapUI
+from ui import MapUI, UIMode
 
 
 DEFAULT_TOY_NAME = "SB-F11F"
@@ -186,7 +186,6 @@ class Session:
 
     def run(self) -> None:
         origin_cell = (0, 0)
-        goal_cell = self._prompt_goal_cell((24, 24))
 
         _install_collision_helper_guard()
 
@@ -200,6 +199,9 @@ class Session:
                 cell_size_cm=self.cell_size_cm,
                 origin_cell=origin_cell,
             )
+            self.ui = ui
+            self.mapper = mapper
+            self.robot = robot
             explorer = Explorer(robot, mapper)
             navigator = Navigator(robot, mapper)
             explorer.register()
@@ -212,12 +214,18 @@ class Session:
                     robot=robot,
                     worker=explorer.run,
                     snapshot_fn=lambda: (mapper.snapshot(), explorer.snapshot(), None),
-                    goal_cell=goal_cell,
+                    goal_cell=None,
                     on_stop=explorer.request_stop,
                 )
                 if not ui.running:
                     return
 
+                goal_cell = self._select_goal_via_ui()
+                if goal_cell is None:
+                    # User exited during goal selection.
+                    return
+
+                ui.set_mode(UIMode.NAVIGATE)
                 nav_success = self._run_with_live_ui(
                     phase_name="NAVIGATE",
                     ui=ui,
@@ -236,35 +244,50 @@ class Session:
                 flush=True,
             )
 
-    def _prompt_goal_cell(self, default_cell: Cell) -> Cell:
-        while True:
-            raw = input(
-                f"Goal cell row,col (blank for {default_cell[0]},{default_cell[1]}): "
-            ).strip()
-            if not raw:
-                return default_cell
+    def _select_goal_via_ui(self) -> Optional[Cell]:
+        """Run the SELECT_GOAL phase. Blocks until the user confirms a
+        goal or closes the UI. Returns the chosen cell, or None if the
+        user exited without selecting a goal.
 
-            parts = raw.split(",")
-            if len(parts) != 2:
-                print("Please enter goal as row,col (example: 20,26).", flush=True)
-                continue
+        Path-feasibility is checked from the origin cell (0, 0), since
+        the user will physically reposition the robot to the start
+        before navigation begins."""
+        goal_holder: Dict[str, Cell] = {}
+        confirmed_event = threading.Event()
 
-            try:
-                row = int(parts[0].strip())
-                col = int(parts[1].strip())
-            except ValueError:
-                print("Row/col must both be integers.", flush=True)
-                continue
+        origin_cell: Cell = (0, 0)
 
-            if not (0 <= row < self.map_height_cells and 0 <= col < self.map_width_cells):
-                print(
-                    f"Goal must be in-bounds: row [0,{self.map_height_cells - 1}], "
-                    f"col [0,{self.map_width_cells - 1}]",
-                    flush=True,
-                )
-                continue
+        def is_path_feasible(candidate: Cell) -> bool:
+            plan = plan_path(self.mapper, origin_cell, candidate, inflate=True)
+            return plan.success
 
-            return (row, col)
+        def on_goal_confirmed(cell: Cell) -> None:
+            goal_holder["cell"] = cell
+            confirmed_event.set()
+
+        self.ui.set_phase_name("SELECT_GOAL")
+        self.ui.set_mode(
+            UIMode.SELECT_GOAL,
+            on_goal_confirmed=on_goal_confirmed,
+            is_path_feasible=is_path_feasible,
+        )
+
+        # Drive the tick loop on this thread until confirmation or exit.
+        while not confirmed_event.is_set():
+            if not self.ui.tick(
+                snapshot=self.mapper.snapshot(),
+                pose=self.robot.get_pose(),
+                explorer_snapshot=None,
+                nav_snapshot=None,
+                goal_cell=None,
+                fps=30,
+                on_stop=None,
+                on_event=None,
+            ):
+                # User closed the UI (ESC or QUIT).
+                return None
+
+        return goal_holder.get("cell")
 
     def _run_with_live_ui(
         self,
